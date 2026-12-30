@@ -1,0 +1,27 @@
+# Build products
+/dist/
+/.build/
+/DerivedData/
+/.swiftpm/
+
+# macOS and local editor state
+.DS_Store
+xcuserdata/
+*.xcuserstate
+*.swp
+*.log
+
+# Local configuration and signing material
+/.local/
+.env
+.env.*
+.envrc
+*.local
+*.key
+*.pem
+*.p12
+*.pfx
+*.keychain
+*.keychain-db
+*.mobileprovision
+*.provisionprofile
