@@ -1,98 +1,84 @@
 import AppKit
 import Carbon
-
-private let hotKeySignature: OSType = 0x53505357 // "SPSW"
+import OSLog
 
 final class HotKeyManager {
-    enum Action {
-        case next
-        case previous
-    }
+    var onHotKey: ((WindowSelection.Direction) -> Void)?
 
-    var onHotKey: ((Action) -> Void)?
-
-    private var nextHotKeyRef: EventHotKeyRef?
-    private var prevHotKeyRef: EventHotKeyRef?
+    private static let signature: OSType = 0x53505357 // "SPSW"
+    private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "SpaceSwitch", category: "HotKeys")
+    private var hotKeyRefs: [EventHotKeyRef] = []
     private var handlerRef: EventHandlerRef?
-
-    private static weak var active: HotKeyManager?
-
-    private let nextID = EventHotKeyID(signature: hotKeySignature, id: 1)
-    private let prevID = EventHotKeyID(signature: hotKeySignature, id: 2)
+    private var generation: UInt = 0
 
     func register() {
         unregister()
-        HotKeyManager.active = self
-
+        let target = GetApplicationEventTarget()
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
-
-        InstallEventHandler(
-            GetApplicationEventTarget(),
-            { (_, event, _) -> OSStatus in
-                var hotKeyID = EventHotKeyID()
-                let status = GetEventParameter(
-                    event,
-                    EventParamName(kEventParamDirectObject),
-                    EventParamType(typeEventHotKeyID),
-                    nil,
-                    MemoryLayout<EventHotKeyID>.size,
-                    nil,
-                    &hotKeyID
-                )
-                guard status == noErr else { return noErr }
-                guard hotKeyID.signature == hotKeySignature else { return noErr }
-
-                DispatchQueue.main.async {
-                    guard let manager = HotKeyManager.active else { return }
-                    if hotKeyID.id == 1 {
-                        manager.onHotKey?(.next)
-                    } else if hotKeyID.id == 2 {
-                        manager.onHotKey?(.previous)
-                    }
-                }
-                return noErr
+        let status = InstallEventHandler(
+            target,
+            { _, event, context in
+                guard let event, let context else { return OSStatus(eventNotHandledErr) }
+                let manager = Unmanaged<HotKeyManager>.fromOpaque(context).takeUnretainedValue()
+                return manager.receive(event)
             },
             1,
             &eventType,
-            nil,
+            Unmanaged.passUnretained(self).toOpaque(),
             &handlerRef
         )
+        guard status == noErr else {
+            Self.logger.error("Could not install the global shortcut handler (OSStatus \(status)).")
+            return
+        }
+        register(modifiers: UInt32(optionKey), id: 1, target: target)
+        register(modifiers: UInt32(optionKey | shiftKey), id: 2, target: target)
+    }
 
-        // Option + Tab
-        RegisterEventHotKey(
-            UInt32(kVK_Tab),
-            UInt32(optionKey),
-            nextID,
-            GetApplicationEventTarget(),
-            0,
-            &nextHotKeyRef
+    private func register(modifiers: UInt32, id: UInt32, target: EventTargetRef?) {
+        var reference: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            UInt32(kVK_Tab), modifiers, EventHotKeyID(signature: Self.signature, id: id),
+            target, 0, &reference
         )
-        // Option + Shift + Tab
-        RegisterEventHotKey(
-            UInt32(kVK_Tab),
-            UInt32(optionKey | shiftKey),
-            prevID,
-            GetApplicationEventTarget(),
-            0,
-            &prevHotKeyRef
+        if status == noErr, let reference {
+            hotKeyRefs.append(reference)
+        } else {
+            Self.logger.error("Could not register shortcut \(id) (OSStatus \(status)).")
+        }
+    }
+
+    private func receive(_ event: EventRef) -> OSStatus {
+        var id = EventHotKeyID()
+        let status = GetEventParameter(
+            event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+            nil, MemoryLayout<EventHotKeyID>.size, nil, &id
         )
+        guard status == noErr, id.signature == Self.signature else { return OSStatus(eventNotHandledErr) }
+        let direction: WindowSelection.Direction
+        switch id.id {
+        case 1: direction = .next
+        case 2: direction = .previous
+        default: return OSStatus(eventNotHandledErr)
+        }
+
+        let generation = self.generation
+        DispatchQueue.main.async { [weak self] in
+            guard let self, generation == self.generation else { return }
+            self.onHotKey?(direction)
+        }
+        return noErr
     }
 
     func unregister() {
-        if HotKeyManager.active === self {
-            HotKeyManager.active = nil
+        generation &+= 1
+        for reference in hotKeyRefs {
+            UnregisterEventHotKey(reference)
         }
-        if let nextHotKeyRef {
-            UnregisterEventHotKey(nextHotKeyRef)
-            self.nextHotKeyRef = nil
-        }
-        if let prevHotKeyRef {
-            UnregisterEventHotKey(prevHotKeyRef)
-            self.prevHotKeyRef = nil
-        }
+        hotKeyRefs.removeAll()
         if let handlerRef {
             RemoveEventHandler(handlerRef)
             self.handlerRef = nil

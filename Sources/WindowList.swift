@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Darwin
+import OSLog
 
 struct SwitchableWindow {
     let id: CGWindowID
@@ -10,9 +11,15 @@ struct SwitchableWindow {
     let title: String
     let icon: NSImage
     let accessibilityElement: AXUIElement?
+
+    var identity: WindowIdentity {
+        WindowIdentity(processID: application.processIdentifier, windowID: id)
+    }
 }
 
 enum WindowList {
+    private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "SpaceSwitch", category: "WindowActivation")
+
     private struct WindowInfo {
         let id: CGWindowID
         let pid: pid_t
@@ -78,10 +85,17 @@ enum WindowList {
         let pid = app.processIdentifier
         guard !app.isTerminated, windowInfo(onScreenOnly: true).contains(where: {
             $0.id == window.id && $0.pid == pid
-        }) else { return }
+        }) else {
+            logger.debug("Ignoring activation for a window no longer on the current Space.")
+            return
+        }
 
         if let element = window.accessibilityElement {
-            guard AXUIElementPerformAction(element, kAXRaiseAction as CFString) == .success else { return }
+            let result = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
+            guard result == .success else {
+                logger.error("Accessibility could not raise the selected window (AXError \(result.rawValue)).")
+                return
+            }
             AXUIElementSetAttributeValue(element, kAXMainAttribute as CFString, kCFBooleanTrue)
             let axApp = AXUIElementCreateApplication(pid)
             if AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue) != .success {
@@ -159,10 +173,14 @@ enum WindowList {
     }
 
     private static func activateApplication(_ app: NSRunningApplication) {
+        let accepted: Bool
         if #available(macOS 14.0, *) {
-            app.activate()
+            accepted = app.activate()
         } else {
-            app.activate(options: [.activateIgnoringOtherApps])
+            accepted = app.activate(options: [.activateIgnoringOtherApps])
+        }
+        if !accepted {
+            logger.error("macOS rejected the request to activate the selected application.")
         }
     }
 }

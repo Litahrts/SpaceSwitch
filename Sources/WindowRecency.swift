@@ -2,17 +2,11 @@ import AppKit
 import ApplicationServices
 
 final class WindowRecency {
-    private struct WindowKey: Hashable {
-        let pid: pid_t
-        let id: CGWindowID
-    }
-
     private let workspace = NSWorkspace.shared
     private let ownPID = ProcessInfo.processInfo.processIdentifier
     private var workspaceObservers: [NSObjectProtocol] = []
     private var appObservers: [pid_t: AXObserver] = [:]
-    private var ranks: [WindowKey: Int] = [:]
-    private var nextRank = 0
+    private var history = WindowHistory()
 
     deinit {
         stop()
@@ -46,6 +40,7 @@ final class WindowRecency {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
         appObservers.removeAll()
+        history = WindowHistory()
     }
 
     func ordered(_ windows: [SwitchableWindow]) -> [SwitchableWindow] {
@@ -54,24 +49,15 @@ final class WindowRecency {
         if !workspaceObservers.isEmpty, let app = workspace.frontmostApplication {
             recordFocusedWindow(in: app)
         }
-        if !ranks.isEmpty {
-            let existing = WindowList.allWindowIDs().mapValues(Set.init)
-            if !existing.isEmpty {
-                ranks = ranks.filter { existing[$0.key.pid]?.contains($0.key.id) == true }
-            }
+        if !history.isEmpty {
+            history.removeClosedWindows(existing: WindowList.allWindowIDs())
         }
-
-        // Swift's stable sort preserves the WindowServer order for windows
-        // whose focus or creation we haven't observed, such as at launch.
-        return windows.sorted { rank(of: $0) > rank(of: $1) }
-    }
-
-    private func rank(of window: SwitchableWindow) -> Int {
-        ranks[WindowKey(pid: window.application.processIdentifier, id: window.id)] ?? 0
+        return history.ordered(windows, by: \.identity)
     }
 
     private func applicationChanged(_ notification: Notification) {
-        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        guard !workspaceObservers.isEmpty,
+              let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         else { return }
 
         switch notification.name {
@@ -85,7 +71,7 @@ final class WindowRecency {
             if let observer = appObservers.removeValue(forKey: pid) {
                 CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
             }
-            ranks = ranks.filter { $0.key.pid != pid }
+            history.removeWindows(for: pid)
         default:
             break
         }
@@ -93,14 +79,14 @@ final class WindowRecency {
 
     private func observe(_ app: NSRunningApplication) {
         let pid = app.processIdentifier
-        guard pid > 0, pid != ownPID, app.activationPolicy == .regular, appObservers[pid] == nil
+        guard pid > 0, pid != ownPID, !app.isTerminated, app.activationPolicy == .regular, appObservers[pid] == nil
         else { return }
 
         var observer: AXObserver?
-        let result = AXObserverCreate(pid, { _, element, notification, context in
+        let result = AXObserverCreate(pid, { observer, element, notification, context in
             guard let context else { return }
             let recency = Unmanaged<WindowRecency>.fromOpaque(context).takeUnretainedValue()
-            recency.windowChanged(element, notification: notification as String)
+            recency.windowChanged(element, observer: observer, notification: notification as String)
         }, &observer)
         guard result == .success, let observer else { return }
 
@@ -118,22 +104,22 @@ final class WindowRecency {
         }
     }
 
-    private func windowChanged(_ element: AXUIElement, notification: String) {
+    private func windowChanged(_ element: AXUIElement, observer: AXObserver, notification: String) {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success, appObservers[pid] === observer else { return }
         if notification == kAXWindowCreatedNotification {
-            if !record(element) {
+            if !record(element, pid: pid) {
                 // Some apps emit the creation event before assigning a window ID.
                 DispatchQueue.main.async { [weak self] in
-                    _ = self?.record(element)
+                    guard let self, self.appObservers[pid] === observer else { return }
+                    self.record(element, pid: pid)
                 }
             }
-        } else if let app = workspace.frontmostApplication {
-            var pid: pid_t = 0
-            if AXUIElementGetPid(element, &pid) == .success, pid == app.processIdentifier, !record(element) {
-                let attribute = notification == kAXMainWindowChangedNotification
-                    ? kAXMainWindowAttribute
-                    : kAXFocusedWindowAttribute
-                recordWindow(in: app, attribute: attribute)
-            }
+        } else if let app = workspace.frontmostApplication, pid == app.processIdentifier, !record(element, pid: pid) {
+            let attribute = notification == kAXMainWindowChangedNotification
+                ? kAXMainWindowAttribute
+                : kAXFocusedWindowAttribute
+            recordWindow(in: app, attribute: attribute)
         }
     }
 
@@ -148,18 +134,13 @@ final class WindowRecency {
         guard AXUIElementCopyAttributeValue(axApp, attribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXUIElementGetTypeID()
         else { return }
-        record(value as! AXUIElement)
+        record(value as! AXUIElement, pid: app.processIdentifier)
     }
 
     @discardableResult
-    private func record(_ element: AXUIElement) -> Bool {
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success,
-              let id = WindowList.windowID(for: element)
-        else { return false }
-
-        nextRank += 1
-        ranks[WindowKey(pid: pid, id: id)] = nextRank
+    private func record(_ element: AXUIElement, pid: pid_t) -> Bool {
+        guard let id = WindowList.windowID(for: element) else { return false }
+        history.record(WindowIdentity(processID: pid, windowID: id))
         return true
     }
 }

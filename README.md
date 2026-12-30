@@ -24,6 +24,10 @@ The app targets macOS 13 or later. Building requires Xcode or Command Line Tools
 
 The script compiles for the host architecture and creates and verifies an ad hoc signed app at `dist/SpaceSwitch.app`. A build regenerates `dist/`.
 
+## Tests
+
+Run `./Scripts/test.sh` to check window selection and ordering. The tests run with Command Line Tools and use fixtures that do not need Accessibility permission or launch the installed app.
+
 ## Install
 
 ```sh
@@ -33,6 +37,8 @@ The script compiles for the host architecture and creates and verifies an ad hoc
 The script builds the app, replaces any installed copy at `~/Applications/SpaceSwitch.app`, and registers a per-user LaunchAgent to open it at login.
 
 Enable SpaceSwitch in **System Settings → Privacy & Security → Accessibility** so it can identify, track, and raise individual windows. macOS may require you to renew that permission after installing a rebuilt app. The SpaceSwitch menu bar item opens the Accessibility pane.
+
+Matching Accessibility windows to their WindowServer IDs uses an undocumented macOS symbol. When that symbol or Accessibility access is unavailable, app-level activation is limited to apps with exactly one normal-layer window across Spaces.
 
 ## Project layout
 
